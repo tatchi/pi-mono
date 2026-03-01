@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -204,5 +204,69 @@ describe("SessionManager.setSessionFile with corrupted files", () => {
 		const sm2 = SessionManager.open(corruptedFile, tempDir);
 		expect(sm2.getSessionId()).toBe(sessionId);
 		expect(sm2.getHeader()?.type).toBe("session");
+	});
+});
+
+describe("SessionManager persistence resilience", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = join(tmpdir(), `session-test-${Date.now()}`);
+		mkdirSync(tempDir, { recursive: true });
+	});
+
+	afterEach(() => {
+		rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	it("recreates a missing session directory and rewrites full history", () => {
+		const session = SessionManager.create(tempDir, tempDir);
+
+		session.appendMessage({ role: "user", content: "first user message", timestamp: 1 });
+		session.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "first assistant message" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 2,
+		});
+
+		const sessionFile = session.getSessionFile();
+		expect(sessionFile).toBeTruthy();
+		if (!sessionFile) {
+			throw new Error("Expected session file to be created");
+		}
+		expect(existsSync(sessionFile)).toBe(true);
+
+		// Simulate moving/deleting the active session directory while pi is running.
+		rmSync(tempDir, { recursive: true, force: true });
+
+		expect(() => {
+			session.appendMessage({ role: "user", content: "message after move", timestamp: 3 });
+		}).not.toThrow();
+
+		expect(existsSync(sessionFile)).toBe(true);
+
+		const entries = loadEntriesFromFile(sessionFile);
+		expect(entries).toHaveLength(4);
+		expect(entries[0].type).toBe("session");
+
+		const content = readFileSync(sessionFile, "utf-8");
+		const lines = content.trim().split("\n").filter(Boolean);
+		expect(lines).toHaveLength(4);
+
+		const parsed = lines.map((line) => JSON.parse(line));
+		expect(parsed[0].type).toBe("session");
+		expect(parsed.slice(1).map((entry) => entry.message.role)).toEqual(["user", "assistant", "user"]);
 	});
 });
